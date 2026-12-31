@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "com.example.skyguard.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["PoseMixin", "LeanMixin", "GlowMixin", "RedMixin", "FirstPersonMixin", "ShakeMixin"],
+  "injectors": { "defaultRequire": 1 }
+}

@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "name": "Skyguard",
   "environment": "*",
+  "mixins": ["skyguard.mixins.json"],
   "entrypoints": {
     "main": ["com.example.skyguard.Skyguard"],
     "client": ["com.example.skyguard.SkyguardClient"]

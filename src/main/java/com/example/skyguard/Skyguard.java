@@ -6,8 +6,6 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
-import net.minecraft.core.particles.DustParticleOptions;
-import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.server.level.ServerLevel;
@@ -28,7 +26,6 @@ import net.minecraft.world.entity.projectile.ProjectileUtil;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.*;
-import org.joml.Vector3f;
 
 import java.util.*;
 
@@ -37,9 +34,15 @@ public class Skyguard implements ModInitializer {
     private static final Set<UUID> SPEEDY = new HashSet<>();
     private static final Set<UUID> SHARP = new HashSet<>();
 
+    private static final net.minecraft.resources.ResourceLocation STEEL =
+            net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("skyguard", "steel");
+
     @Override
     public void onInitialize() {
         PayloadTypeRegistry.playC2S().register(Power.TYPE, Power.CODEC);
+        PayloadTypeRegistry.playS2C().register(Sync.TYPE, Sync.CODEC);
+        net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents.JOIN.register((h, sender, server) ->
+                ServerPlayNetworking.send(h.getPlayer(), new Sync(HEROES.contains(h.getPlayer().getUUID()))));
         ServerPlayNetworking.registerGlobalReceiver(Power.TYPE, (p, ctx) -> handle(ctx.player(), p.id()));
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {
@@ -50,6 +53,15 @@ public class Skyguard implements ModInitializer {
                     player.getAbilities().mayfly = true;
                     player.onUpdateAbilities();
                 }
+                // near-invulnerable body: fire, drowning, hunger
+                effect(player, MobEffects.FIRE_RESISTANCE, 0);
+                effect(player, MobEffects.WATER_BREATHING, 0);
+                player.clearFire();
+                player.getFoodData().setFoodLevel(20);
+                if (player.getHealth() < player.getMaxHealth()) player.heal(1);
+                var kb = player.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.KNOCKBACK_RESISTANCE);
+                if (kb != null) kb.addOrUpdateTransientModifier(new net.minecraft.world.entity.ai.attributes.AttributeModifier(
+                        STEEL, 1.0, net.minecraft.world.entity.ai.attributes.AttributeModifier.Operation.ADD_VALUE));
                 effect(player, MobEffects.JUMP, 4);                       // super jump
                 if (SPEEDY.contains(id)) effect(player, MobEffects.MOVEMENT_SPEED, 7);
                 if (SHARP.contains(id)) {                                 // heightened perception
@@ -60,19 +72,28 @@ public class Skyguard implements ModInitializer {
             }
         });
 
-        // Heroes take no fall damage
+        // Only the void and /kill can hurt a hero
         ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) ->
-                !(HEROES.contains(entity.getUUID()) && source.is(DamageTypeTags.IS_FALL)));
+                !HEROES.contains(entity.getUUID()) || source.is(DamageTypeTags.BYPASSES_INVULNERABILITY));
 
-        // Super punch: empty hand only
+        // Sneak + empty hand = super punch. A normal punch stays vanilla.
         AttackEntityCallback.EVENT.register((player, world, hand, target, hit) -> {
             if (world.isClientSide() || !HEROES.contains(player.getUUID()) || !player.getMainHandItem().isEmpty()
-                    || player.isSpectator() || !(target instanceof LivingEntity living)) return InteractionResult.PASS;
-            living.hurt(player.damageSources().playerAttack(player), 20);
+                    || !player.isShiftKeyDown() || player.isSpectator()
+                    || !(target instanceof LivingEntity living)) return InteractionResult.PASS;
+            living.hurt(player.damageSources().playerAttack(player), 100);
             Vec3 look = player.getLookAngle();
-            living.setDeltaMovement(look.x * 3, 0.8, look.z * 3);
+            living.setDeltaMovement(look.x * 5, 1.2, look.z * 5);
             living.hurtMarked = true;
-            sound((ServerPlayer) player, SoundEvents.ANVIL_LAND);
+            for (LivingEntity near : world.getEntitiesOfClass(LivingEntity.class, living.getBoundingBox().inflate(6),
+                    e -> e != player && e != living && e.getVehicle() != player)) {
+                Vec3 away = near.position().subtract(living.position()).normalize();
+                near.hurt(player.damageSources().playerAttack(player), 12);
+                near.setDeltaMovement(away.x * 2, 0.8, away.z * 2);
+                near.hurtMarked = true;
+            }
+            sound((ServerPlayer) player, SoundEvents.LIGHTNING_BOLT_IMPACT);
+            sound((ServerPlayer) player, SoundEvents.WARDEN_SONIC_BOOM);
             return InteractionResult.SUCCESS;
         });
     }
@@ -96,7 +117,13 @@ public class Skyguard implements ModInitializer {
     private static void handle(ServerPlayer p, int id) {
         if (p.isSpectator()) return;
         if (id == Power.HERO) {
-            if (!toggle(HEROES, p, "Hero mode")) {
+            boolean on = toggle(HEROES, p, "Hero mode");
+            ServerPlayNetworking.send(p, new Sync(on));
+            if (!on) {
+                var kb = p.getAttribute(net.minecraft.world.entity.ai.attributes.Attributes.KNOCKBACK_RESISTANCE);
+                if (kb != null) kb.removeModifier(STEEL);
+                p.removeEffect(MobEffects.FIRE_RESISTANCE);
+                p.removeEffect(MobEffects.WATER_BREATHING);
                 p.removeEffect(MobEffects.JUMP);
                 p.removeEffect(MobEffects.MOVEMENT_SPEED);
                 p.removeEffect(MobEffects.NIGHT_VISION);
@@ -116,9 +143,17 @@ public class Skyguard implements ModInitializer {
             case Power.CLAP -> clap(p);
             case Power.SPEED -> { if (!toggle(SPEEDY, p, "Super speed")) p.removeEffect(MobEffects.MOVEMENT_SPEED); }
             case Power.SENSES -> { if (!toggle(SHARP, p, "Heightened perception")) p.removeEffect(MobEffects.NIGHT_VISION); }
+            case Power.SLAM -> {
+                for (LivingEntity e : p.serverLevel().getEntitiesOfClass(LivingEntity.class, p.getBoundingBox().inflate(5),
+                        e -> e != p && e.getVehicle() != p)) {
+                    e.hurt(p.damageSources().playerAttack(p), 10);
+                    e.setDeltaMovement(e.getDeltaMovement().add(0, 0.9, 0));
+                    e.hurtMarked = true;
+                }
+                sound(p, SoundEvents.ANVIL_LAND);
+            }
             case Power.BOOM -> {
                 sound(p, SoundEvents.WARDEN_SONIC_BOOM);
-                p.serverLevel().sendParticles(ParticleTypes.SONIC_BOOM, p.getX(), p.getY() + 1, p.getZ(), 1, 0, 0, 0, 0);
             }
         }
     }
@@ -144,12 +179,6 @@ public class Skyguard implements ModInitializer {
             float hardness = state.getDestroySpeed(level, block.getBlockPos());
             if (hardness >= 0 && hardness < 50 && p.mayInteract(level, block.getBlockPos()) && p.mayBuild())
                 level.destroyBlock(block.getBlockPos(), true, p);
-        }
-        DustParticleOptions red = new DustParticleOptions(new Vector3f(1f, 0f, 0f), 0.6f);
-        Vec3 dir = end.subtract(eyes);
-        for (double d = 1; d < dir.length(); d += 0.4) {
-            Vec3 at = eyes.add(dir.normalize().scale(d));
-            level.sendParticles(red, at.x, at.y - 0.1, at.z, 1, 0, 0, 0, 0);
         }
     }
 
@@ -178,6 +207,5 @@ public class Skyguard implements ModInitializer {
             e.hurtMarked = true;
         }
         sound(p, SoundEvents.LIGHTNING_BOLT_THUNDER);
-        p.serverLevel().sendParticles(ParticleTypes.EXPLOSION, p.getX(), p.getY() + 1, p.getZ(), 20, 3, 0.5, 3, 0);
     }
 }
