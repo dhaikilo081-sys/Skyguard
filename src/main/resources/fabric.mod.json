@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "skyguard",
+  "version": "1.0.0",
+  "name": "Skyguard",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.example.skyguard.Skyguard"],
+    "client": ["com.example.skyguard.SkyguardClient"]
+  },
+  "depends": { "minecraft": "1.21.1", "fabricloader": ">=0.16.0", "fabric-api": "*", "java": ">=21" }
+}
