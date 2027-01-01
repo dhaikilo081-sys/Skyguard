@@ -6,6 +6,7 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetPassengersPacket;
 import net.minecraft.server.level.ServerLevel;
@@ -37,6 +38,11 @@ public class Skyguard implements ModInitializer {
     private static final net.minecraft.resources.ResourceLocation STEEL =
             net.minecraft.resources.ResourceLocation.fromNamespaceAndPath("skyguard", "steel");
 
+    private static int focusTicks;
+
+    static boolean isHero(UUID id) { return HEROES.contains(id); }
+    private static float normalRate = 20;
+
     @Override
     public void onInitialize() {
         PayloadTypeRegistry.playC2S().register(Power.TYPE, Power.CODEC);
@@ -45,7 +51,12 @@ public class Skyguard implements ModInitializer {
                 ServerPlayNetworking.send(h.getPlayer(), new Sync(HEROES.contains(h.getPlayer().getUUID()))));
         ServerPlayNetworking.registerGlobalReceiver(Power.TYPE, (p, ctx) -> handle(ctx.player(), p.id()));
 
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            if (focusTicks > 0) server.tickRateManager().setTickRate(normalRate);
+            focusTicks = 0;
+        });
         ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if (focusTicks > 0 && --focusTicks == 0) server.tickRateManager().setTickRate(normalRate);
             for (ServerPlayer player : server.getPlayerList().getPlayers()) {
                 UUID id = player.getUUID();
                 if (!HEROES.contains(id)) continue;
@@ -96,6 +107,7 @@ public class Skyguard implements ModInitializer {
             sound((ServerPlayer) player, SoundEvents.WARDEN_SONIC_BOOM);
             return InteractionResult.SUCCESS;
         });
+        Combat.init();      // after the super punch, so it runs second
     }
 
     private static void effect(ServerPlayer p, net.minecraft.core.Holder<net.minecraft.world.effect.MobEffect> e, int level) {
@@ -137,8 +149,13 @@ public class Skyguard implements ModInitializer {
             return;
         }
         if (!HEROES.contains(p.getUUID())) return;
+        if (id >= 100) {
+            laser(p, Math.min(2, (id - 100) / 10), Math.min(2, (id - 100) % 10));
+            return;
+        }
         switch (id) {
-            case Power.LASER -> laser(p);
+            case Power.FOCUS -> focus(p);
+            case Power.KICK, Power.UPPER, Power.POUND, Power.CATCH, Power.DEFLECT, Power.THROW, Power.FINISH -> Combat.handle(p, id);
             case Power.CARRY -> { if (p.getPassengers().isEmpty()) pickUp(p); else drop(p); }
             case Power.CLAP -> clap(p);
             case Power.SPEED -> { if (!toggle(SPEEDY, p, "Super speed")) p.removeEffect(MobEffects.MOVEMENT_SPEED); }
@@ -163,7 +180,7 @@ public class Skyguard implements ModInitializer {
                 e -> e instanceof LivingEntity && e.isAlive() && e.getVehicle() != p, from.distanceToSqr(to));
     }
 
-    private static void laser(ServerPlayer p) {
+    private static void laser(ServerPlayer p, int width, int intensity) {
         ServerLevel level = p.serverLevel();
         Vec3 eyes = p.getEyePosition();
         Vec3 end = eyes.add(p.getLookAngle().scale(48));
@@ -171,14 +188,37 @@ public class Skyguard implements ModInitializer {
         if (block.getType() != HitResult.Type.MISS) end = block.getLocation();
         EntityHitResult hit = aim(p, eyes, end);
         if (hit != null) {
-            end = hit.getLocation();
-            hit.getEntity().igniteForSeconds(4);
-            hit.getEntity().hurt(p.damageSources().playerAttack(p), 5);
-        } else if (block.getType() != HitResult.Type.MISS && p.tickCount % 4 == 0) {
-            BlockState state = level.getBlockState(block.getBlockPos());
-            float hardness = state.getDestroySpeed(level, block.getBlockPos());
-            if (hardness >= 0 && hardness < 50 && p.mayInteract(level, block.getBlockPos()) && p.mayBuild())
-                level.destroyBlock(block.getBlockPos(), true, p);
+            hit.getEntity().igniteForSeconds(2 + intensity * 3);
+            hit.getEntity().hurt(p.damageSources().playerAttack(p), 5 << intensity);
+        } else if (block.getType() != HitResult.Type.MISS && p.tickCount % (6 - intensity * 2) == 0) {
+            int r = width == 2 ? 1 : 0;      // wide beam cuts a 3x3 area
+            BlockPos c = block.getBlockPos();
+            var side = block.getDirection().getAxis();
+            for (BlockPos pos : BlockPos.betweenClosed(
+                    c.offset(side == net.minecraft.core.Direction.Axis.X ? 0 : -r, side == net.minecraft.core.Direction.Axis.Y ? 0 : -r,
+                            side == net.minecraft.core.Direction.Axis.Z ? 0 : -r),
+                    c.offset(side == net.minecraft.core.Direction.Axis.X ? 0 : r, side == net.minecraft.core.Direction.Axis.Y ? 0 : r,
+                            side == net.minecraft.core.Direction.Axis.Z ? 0 : r))) {
+                BlockState state = level.getBlockState(pos);
+                float hardness = state.getDestroySpeed(level, pos);
+                if (!state.isAir() && hardness >= 0 && hardness < 50 && p.mayInteract(level, pos) && p.mayBuild())
+                    level.destroyBlock(pos, true, p);
+            }
+        }
+    }
+
+    /** True slow motion in single player; slowed mobs on servers. */
+    private static void focus(ServerPlayer p) {
+        var server = p.server;
+        if (server.isSingleplayer()) {
+            if (focusTicks == 0) {
+                normalRate = server.tickRateManager().tickrate();
+                server.tickRateManager().setTickRate(7);
+            }
+            focusTicks = 5;
+        } else {
+            for (Mob m : p.serverLevel().getEntitiesOfClass(Mob.class, p.getBoundingBox().inflate(20)))
+                m.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 10, 6, false, false));
         }
     }
 

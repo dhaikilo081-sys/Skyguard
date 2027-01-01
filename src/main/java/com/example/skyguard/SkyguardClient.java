@@ -37,7 +37,7 @@ import org.lwjgl.glfw.GLFW;
 import java.util.*;
 
 public class SkyguardClient implements ClientModInitializer {
-    private KeyMapping hero, boom, laser, carry, clap, speed, senses, xray, hearing;
+    private KeyMapping hero, boom, laser, carry, clap, speed, senses, xray;
     public static boolean heroOn, xrayOn, booming;
     public static int clapTicks;
     public static float lean, prevLean;          // body tilt in degrees
@@ -69,8 +69,11 @@ public class SkyguardClient implements ClientModInitializer {
         speed = key("Super speed", GLFW.GLFW_KEY_B);
         senses = key("Perception", GLFW.GLFW_KEY_N);
         xray = key("X-ray vision", GLFW.GLFW_KEY_X);
-        hearing = key("Super hearing", GLFW.GLFW_KEY_H);
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+        ClientTickEvents.END_CLIENT_TICK.register(Visions::tick);
+        Visions.init();
+        ClientTickEvents.END_CLIENT_TICK.register(CombatClient::tick);
+        CombatClient.init();
         WorldRenderEvents.AFTER_TRANSLUCENT.register(this::render);
         ClientPlayNetworking.registerGlobalReceiver(Sync.TYPE, (sync, ctx) -> heroOn = sync.on());
         LivingEntityFeatureRendererRegistrationCallback.EVENT.register((type, renderer, helper, context) -> {
@@ -86,6 +89,7 @@ public class SkyguardClient implements ClientModInitializer {
                     rings.add(new Ring(at.add(look.scale(i * 1.5)), look, age + i * 2, 7f - i * 1.5f, i == 1 ? 0xFFD27F : 0xDDF4FF));
                 rings.add(new Ring(target.position().add(0, 0.15, 0), new Vec3(0, 1, 0), age, 9f, 0x9FD8FF));
                 shake = 1f;
+                CombatClient.impact(target.position(), 4);
             }
             return InteractionResult.PASS;
         });
@@ -93,9 +97,9 @@ public class SkyguardClient implements ClientModInitializer {
             if (shake > 0.6f) g.fill(0, 0, g.guiWidth(), g.guiHeight(), ((int) ((shake - 0.6f) * 250) << 24) | 0xFFFFFF);
             Minecraft mc = Minecraft.getInstance();
             if (heroOn && !mc.options.hideGui) {                        // power list
-                KeyMapping[] keys = {boom, laser, carry, clap, speed, senses, xray, hearing};
-                String[] names = {"Sonic flight", "Laser eyes", "Carry", "Thunder clap", "Super speed", "Perception", "X-ray", "Hearing"};
-                boolean[] active = {booming, lasering, !mc.player.getPassengers().isEmpty(), clapTicks > 0, false, false, xrayOn, false};
+                KeyMapping[] keys = {boom, laser, carry, clap, speed, senses, xray};
+                String[] names = {"Sonic flight", "Laser eyes", "Carry", "Thunder clap", "Super speed", "Perception", "X-ray"};
+                boolean[] active = {booming, lasering, !mc.player.getPassengers().isEmpty(), clapTicks > 0, false, false, xrayOn};
                 g.drawString(mc.font, "SKYGUARD", 4, 4, 0xFFF0BE32);
                 for (int i = 0; i < keys.length; i++)
                     g.drawString(mc.font, "[" + keys[i].getTranslatedKeyMessage().getString() + "] " + names[i],
@@ -125,7 +129,7 @@ public class SkyguardClient implements ClientModInitializer {
         if (shake < 0.02f) shake = 0;
         bursts.removeIf(b -> age - b.born() > 10);
         while (hero.consumeClick()) send(Power.HERO);
-        while (carry.consumeClick()) send(Power.CARRY);
+        while (carry.consumeClick()) send(mc.player.isShiftKeyDown() && !mc.player.getPassengers().isEmpty() ? Power.THROW : Power.CARRY);
         while (clap.consumeClick()) if (heroOn && clapTicks == 0) clapTicks = 12;
         if (clapTicks > 0) {
             if (clapTicks == 6) {                       // the moment the hands meet
@@ -140,8 +144,8 @@ public class SkyguardClient implements ClientModInitializer {
         }
         while (speed.consumeClick()) send(Power.SPEED);
         while (senses.consumeClick()) send(Power.SENSES);
-        lasering = heroOn && laser.isDown();
-        if (lasering) send(Power.LASER);
+        lasering = Visions.mayFire(heroOn && laser.isDown());
+        if (lasering) send(Visions.laserId());
 
         boolean boost = heroOn && boom.isDown() && mc.player.getAbilities().flying;
         if (boost) {
@@ -161,7 +165,8 @@ public class SkyguardClient implements ClientModInitializer {
         rings.removeIf(r -> age - r.born() > 12);
 
         // landing slam: fast descent followed by touching the ground
-        if (heroOn && mc.player.onGround() && fallSpeed < -0.9) {
+        if (heroOn && !CombatClient.pounding && mc.player.onGround() && fallSpeed < -0.9) {
+            CombatClient.impact(mc.player.position(), 4);
             send(Power.SLAM);
             bursts.add(new Burst(mc.player.position().add(0, 0.5, 0), age, 4f));
             shake = 0.9f;
@@ -192,14 +197,6 @@ public class SkyguardClient implements ClientModInitializer {
                     ores.put(pos.immutable(), color(mc.level.getBlockState(pos)));
         }
 
-        while (hearing.consumeClick()) {
-            List<Mob> mobs = new ArrayList<>(mc.level.getEntitiesOfClass(Mob.class, mc.player.getBoundingBox().inflate(48)));
-            mobs.sort(Comparator.comparingDouble(m -> m.distanceToSqr(mc.player)));
-            mc.player.displayClientMessage(Component.literal("You hear " + mobs.size() + " mobs. Nearest:"), false);
-            for (Mob m : mobs.subList(0, Math.min(10, mobs.size())))
-                mc.player.displayClientMessage(Component.literal(" - ").append(m.getName())
-                        .append(" at " + m.getBlockX() + ", " + m.getBlockY() + ", " + m.getBlockZ()), false);
-        }
     }
 
     private static int color(BlockState s) {
@@ -254,15 +251,16 @@ public class SkyguardClient implements ClientModInitializer {
             Vec3 right = look.cross(new Vec3(0, 1, 0)).normalize();
             Vec3 up = right.cross(look).normalize();
             float pulse = 1f + 0.2f * (float) Math.sin((age + partial) * 2.5);
+            double wide = Visions.beamScale(), hot = Visions.beamGlow();
             for (int side = -1; side <= 1; side += 2) {
                 Vec3 from = eyes.add(look.scale(0.35)).add(right.scale(0.11 * side)).subtract(up.scale(0.04)).subtract(cam);
                 Vec3 to = end.subtract(cam);
-                beam(buf, m, from, to, 0.012 * pulse, 0.09 * pulse, 0xFF0000, 90);
-                beam(buf, m, from, to, 0.006, 0.04, 0xFF2010, 200);
-                beam(buf, m, from, to, 0.003, 0.012, 0xFFD0C0, 255);
+                beam(buf, m, from, to, 0.012 * pulse * wide, 0.09 * pulse * wide, 0xFF0000, (int) (90 * hot));
+                beam(buf, m, from, to, 0.006 * wide, 0.04 * wide, 0xFF2010, (int) (200 * hot));
+                beam(buf, m, from, to, 0.003 * wide, 0.012 * wide, 0xFFD0C0, Math.min(255, (int) (255 * hot)));
             }
             Vec3 spot = end.subtract(cam).subtract(look.scale(0.05));
-            glow(buf, m, spot, 0.45 * pulse, 0xFF4010, 170);
+            glow(buf, m, spot, 0.45 * pulse * wide, 0xFF4010, (int) (170 * hot));
             glow(buf, m, spot, 0.15, 0xFFE0C0, 255);
         }
 
@@ -328,21 +326,21 @@ public class SkyguardClient implements ClientModInitializer {
         RenderSystem.disableBlend();
     }
 
-    private static BufferBuilder begin() {
+    static BufferBuilder begin() {
         return Tesselator.getInstance().begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
     }
 
-    private static void draw(BufferBuilder buf) {
+    static void draw(BufferBuilder buf) {
         MeshData mesh = buf.build();
         if (mesh != null) BufferUploader.drawWithShader(mesh);
     }
 
-    private static void vert(BufferBuilder buf, Matrix4f m, Vec3 v, int rgb, int alpha) {
+    static void vert(BufferBuilder buf, Matrix4f m, Vec3 v, int rgb, int alpha) {
         buf.addVertex(m, (float) v.x, (float) v.y, (float) v.z)
                 .setColor((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, Math.max(0, alpha));
     }
 
-    private static void beam(BufferBuilder buf, Matrix4f m, Vec3 from, Vec3 to, double w1, double w2, int rgb, int alpha) {
+    static void beam(BufferBuilder buf, Matrix4f m, Vec3 from, Vec3 to, double w1, double w2, int rgb, int alpha) {
         Vec3 dir = to.subtract(from);
         Vec3 s1 = dir.cross(from).normalize().scale(w1);
         Vec3 s2 = dir.cross(to).normalize().scale(w2);
@@ -353,7 +351,7 @@ public class SkyguardClient implements ClientModInitializer {
     }
 
     /** A soft camera-facing disc of light. */
-    private static void glow(BufferBuilder buf, Matrix4f m, Vec3 c, double radius, int rgb, int alpha) {
+    static void glow(BufferBuilder buf, Matrix4f m, Vec3 c, double radius, int rgb, int alpha) {
         Vec3 n = c.normalize();
         Vec3 a = n.cross(Math.abs(n.y) > 0.9 ? new Vec3(1, 0, 0) : new Vec3(0, 1, 0)).normalize();
         Vec3 b = n.cross(a).normalize();
@@ -366,7 +364,7 @@ public class SkyguardClient implements ClientModInitializer {
         }
     }
 
-    private static void cube(BufferBuilder buf, Matrix4f m, Vec3 o, double s, int rgb, int alpha) {
+    static void cube(BufferBuilder buf, Matrix4f m, Vec3 o, double s, int rgb, int alpha) {
         int[][] faces = {{0,1,3,2},{4,6,7,5},{0,4,5,1},{2,3,7,6},{0,2,6,4},{1,5,7,3}};
         for (int[] face : faces)
             for (int c : face)

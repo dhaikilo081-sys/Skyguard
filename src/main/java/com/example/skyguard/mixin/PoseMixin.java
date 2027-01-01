@@ -19,6 +19,7 @@ public class PoseMixin {
     private void skyguard$pose(LivingEntity e, float swing, float amount, float age, float yaw, float pitch, CallbackInfo ci) {
         // age 0 means the first-person hand renderer is posing the model
         if (e != Minecraft.getInstance().player || !SkyguardClient.heroOn || age == 0) return;
+        if (com.example.skyguard.CombatClient.pose(rightArm, leftArm, rightLeg, leftLeg)) return;
         if (SkyguardClient.clapTicks > 0) {
             // ticks 12-9: arms swing wide, 8-6: slam together, 5-1: hold
             int t = SkyguardClient.clapTicks;
